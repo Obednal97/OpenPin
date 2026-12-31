@@ -14,7 +14,7 @@ from pathlib import Path
 
 import requests as http_requests
 
-from app.state.cloud_files import audio_url, list_recordings, merge_cloud_titles, recording_key
+from app.state.cloud_files import audio_url, list_recordings, recording_key
 from app.utils import pairing_store
 from app.utils.audio import unwrap_ogg_to_raw_opus, wrap_opus_ogg
 from app.utils.config import load_config, update_config
@@ -829,12 +829,26 @@ def _resolve_cloud_session_id(date_str, filename, rec_dir, dismissed, cloud_file
     return sid
 
 
+_download_lock = threading.Lock()
+
+
+def download_cloud_recordings():
+    """Prevent timer and manual sync from writing the same download concurrently."""
+    if not _download_lock.acquire(blocking=False):
+        return {"files": [], "message": "Cloud sync already running"}
+    try:
+        return _download_cloud_recordings()
+    finally:
+        _download_lock.release()
+
+
 def download_cloud_recordings():
     """Download all cloud recordings, convert raw Opus to OGG."""
     if not _cloud_state["logged_in"] or not _cloud_state["token"]:
         return {"error": "Not logged in to Plaud cloud"}
 
-    files, migrated = list_recordings(cloud_api)
+    raw = {}
+    files, migrated = list_recordings(cloud_api, on_item=raw.__setitem__)
     if not files:
         return {"files": [], "message": "No recordings in cloud"}
 
@@ -964,21 +978,23 @@ def download_cloud_recordings():
         except Exception as e:
             results.append({"session_id": session_id, "status": f"error: {e}", "cloud_name": name})
 
+    metadata = {}
     if migrated:
-        # Keep the original display title (including punctuation), independent
-        # of the sanitized filename. Include earlier downloads on the next sync.
-        titles_by_id = {f["id"]: f["filename"] for f in files if f["filename"] != f["id"]}
-        titles = {
-            row["session_id"]: titles_by_id[cloud_file_ids[row["session_id"]]]
+        from app.state import cloud
+        from app.state.cloud_metadata import sync_metadata
+
+        index = {f["id"]: f for f in files}
+        matched = {
+            row["session_id"]: index[cloud_file_ids[row["session_id"]]]
             for row in results
-            if row["status"] in ("new", "exists") and cloud_file_ids.get(row["session_id"]) in titles_by_id
+            if row["status"] in ("new", "exists") and cloud_file_ids.get(row["session_id"]) in index
         }
-        if titles:
-            update_config(lambda c: merge_cloud_titles(c, titles))
+        metadata = sync_metadata(cloud, matched, raw)
+        logging.info("Plaud metadata counts: %s", metadata)
 
     if results and all(row["status"] not in ("new", "exists") for row in results):
         raise ValueError("Plaud returned recordings but none could be downloaded. Try again later.")
-    return {"files": results}
+    return {"files": results, "metadata": metadata}
 
 
 def upload_to_cloud(ogg_path, filename, duration, file_type="OPUS", scene=1, start_time_ms=None):

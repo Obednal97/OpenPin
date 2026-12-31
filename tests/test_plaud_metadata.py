@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from app.state.cloud_files import merge_cloud_titles
-from scripts.import_plaud_metadata import backfill, parse_text
+from app.state.cloud_metadata import backfill, parse_text
 
 
 class MetadataTest(unittest.TestCase):
@@ -22,7 +22,7 @@ class MetadataTest(unittest.TestCase):
         segment = parse_text(raw, 5)["segments"][0]
         self.assertEqual(segment, dict(text="Hi", speaker="Speaker 0", start=1, end=3))
 
-    @patch("scripts.import_plaud_metadata.read_content", return_value="Notes")
+    @patch("app.state.cloud_metadata.read_content", return_value="Notes")
     def test_preserve_local_text(self, read):
         objects = [dict(object_type=k, task_status=1, content_url=k) for k in ("TRANSCRIPT", "SUMMARY")]
         api = Mock(return_value={"data": {"objects": objects}})
@@ -36,7 +36,7 @@ class MetadataTest(unittest.TestCase):
             api.assert_called_once()
 
     def test_folder_and_tags(self):
-        from scripts.import_plaud_metadata import organization
+        from app.state.cloud_metadata import organization
 
         stats = Counter()
         item = {"parent_folder": {"name": "Work"}, "tags": [{"name": "Call"}]}
@@ -47,7 +47,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(stats["unresolved_tags"], 1)
 
     def test_local_tags_and_limits(self):
-        from scripts.import_plaud_metadata import merge_labels
+        from app.state.cloud_metadata import merge_labels
 
         config = {"recording_tags": {"sid": ["Local"]}}
         stats = Counter()
@@ -59,3 +59,46 @@ class MetadataTest(unittest.TestCase):
         result = merge_labels(config, "sid", list(map(str, range(18))), [], stats)
         self.assertEqual(len(result), 20)
         self.assertEqual(stats["over_limit"], 1)
+
+    def test_existing_audio_sync(self):
+        from app.state import cloud
+
+        sid = "cloud_test"
+        config = {"cloud_file_ids": {sid: "f_1"}}
+        item = {"file_id": "f_1", "name": "Title", "duration_ms": 5000,
+                "parent_folder": {"name": "Work"}, "tags": ["Call"]}
+        detail = {"objects": [{"object_type": k, "task_status": 1, "content_url": k}
+                              for k in ("SUMMARY", "TRANSCRIPT")]}
+
+        def api(endpoint, **kwargs):
+            return {"/file/simple/web": {"status": -1800907},
+                    "/file-app/v4/recordings/all": {"data": {"items": [item]}},
+                    "/file-app/v4/files/detail/f_1": {"data": detail}}[endpoint]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / (sid + ".mp3")
+            audio.write_bytes(b"untouched")
+            with patch.dict(cloud._cloud_state, logged_in=True, token="test"), patch.multiple(
+                cloud, cloud_api=api, load_config=lambda: config, update_config=lambda fn: fn(config),
+                get_recordings_dir=lambda: root, TRANSCRIPTS_DIR=root
+            ), patch("app.state.cloud_metadata.read_content", side_effect=[
+                '[{"content":"Hi","speaker":0,"start_time":0,"end_time":3}]', "Notes"
+            ]) as read:
+                result = cloud.download_cloud_recordings()
+                self.assertEqual(result["files"][0]["status"], "exists")
+                self.assertEqual(result["metadata"]["labels_added"], 2)
+                self.assertEqual(config["recording_names"][sid], "Title")
+                path = root / (sid + ".json")
+                data = json.loads(path.read_text())
+                self.assertEqual(data["summary"], "Notes")
+                self.assertEqual(data["text"], "Hi")
+                data.update(text="edited", tags=["Call"])
+                path.write_text(json.dumps(data))
+                config["recording_tags"][sid] = ["Call"]
+                config["recording_names"][sid] = "local"
+                cloud.download_cloud_recordings()
+                self.assertEqual(config["recording_names"][sid], "local")
+                self.assertEqual(json.loads(path.read_text()), data)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(audio.read_bytes(), b"untouched")
