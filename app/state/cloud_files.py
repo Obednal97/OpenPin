@@ -21,7 +21,7 @@ def _data(reply):
     return reply["data"]
 
 
-def list_recordings(api):
+def list_recordings(api, *, on_item=None):
     params = dict(skip=0, limit=9999, is_trash=0, sort_by="start_time", is_desc="true")
     reply = api("/file/simple/web", params=params)
     if not isinstance(reply, dict) or str(reply.get("status")) != str(MIGRATED):
@@ -44,6 +44,8 @@ def list_recordings(api):
             fid = item.get("file_id")
             if not isinstance(fid, str) or not fid:
                 raise ValueError("Missing Plaud 4.0 recording ID")
+            if on_item is not None:
+                on_item(fid, item)
             files[fid] = {
                 "id": fid,
                 "filename": item.get("name") or fid,

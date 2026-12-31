@@ -84,15 +84,102 @@ def payload(api, obj):
     return read_content(url)
 
 
-def backfill(api, path, item, stats):
+def organization(item, detail, stats):
+    """Prefer the user-visible folder over Plaud's per-recording container."""
+    node = detail.get("node") or {}
+    meta = detail.get("meta") or {}
+    labels = []
+    folder = node.get("display_folder") or item.get("parent_folder") or item.get("display_folder")
+    name = folder.get("name") if isinstance(folder, dict) else folder
+    if isinstance(name, str) and name.strip():
+        labels.append("📁 " + name.strip())
+        stats["with_folder"] += 1
+    elif folder or item.get("parent_folder_id"):
+        stats["unresolved_folder"] += 1
+    tags = []
+    ids = set()
+    for source in (item, node, meta, detail):
+        for key in ("tag_ids", "filetag_id_list"):
+            values = source.get(key)
+            if isinstance(values, list):
+                ids.update(str(v) for v in values)
+        for key in ("tags", "tag_list", "filetags", "tag_names"):
+            values = source.get(key)
+            if not isinstance(values, list):
+                continue
+            for value in values:
+                if isinstance(value, dict):
+                    tag = value.get("name") or value.get("tag_name")
+                    if not tag and value.get("id"):
+                        ids.add(str(value["id"]))
+                else:
+                    tag = value
+                if isinstance(tag, str) and tag.strip():
+                    tags.append(tag.strip())
+    tags = [t for t in tags if t not in ids]
+    if tags:
+        stats["with_tags"] += 1
+    elif ids:
+        stats["unresolved_tags"] += 1
+    return list(dict.fromkeys(labels + tags))
+
+
+def merge_labels(config, sid, labels, old, stats):
+    from app.utils.tags import MAX_TAGS_PER_RECORDING, normalise_tag
+    from app.utils.constants import DEFAULT_TAGS
+
+    current = list(config.get("recording_tags", {}).get(sid, []))
+    custom = config.setdefault("custom_tags", [])
+    for raw in old + labels:
+        try:
+            tag = normalise_tag(raw, current + DEFAULT_TAGS + custom)
+        except ValueError:
+            stats["invalid_labels"] += 1
+            continue
+        if tag in current:
+            continue
+        if len(current) >= MAX_TAGS_PER_RECORDING:
+            stats["over_limit"] += 1
+            continue
+        current.append(tag)
+        if tag not in DEFAULT_TAGS + custom:
+            custom.append(tag)
+        if raw in labels:
+            stats["labels_added"] += 1
+    config.setdefault("recording_tags", {})[sid] = current
+    return current
+
+
+def import_labels(cloud, sid, path, labels, stats):
+    from app.utils.fileio import atomic_write
+
+    if not labels:
+        return
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    old = data.get("tags") or []
+    merged = []
+
+    def apply(config):
+        merged.extend(merge_labels(config, sid, labels, old, stats))
+
+    cloud.update_config(apply)
+    if path.exists() and merged != old and set(old).issubset(merged):
+        data["tags"] = merged
+        atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
+    elif not set(old).issubset(merged):
+        stats["mirror_skipped"] += 1
+
+
+def backfill(api, path, item, stats, detail=None):
     from app.utils.fileio import atomic_write
 
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     wants_text = not (data.get("text") or data.get("segments"))
     if not wants_text and data.get("summary"):
         return
-    reply = api("/file-app/v4/files/detail/" + quote(item["id"], safe=""))
-    objects = reply["data"]["objects"]
+    if detail is None:
+        detail = api("/file-app/v4/files/detail/" + quote(item["id"], safe=""))["data"]
+    objects = detail["objects"]
     additions = {}
     for kind in ("TRANSCRIPT", "SUMMARY"):
         if (kind == "TRANSCRIPT" and not wants_text) or (kind == "SUMMARY" and data.get("summary")):
@@ -136,7 +223,8 @@ def main():
     cloud.load_cloud_token()
     if not cloud.is_logged_in():
         raise SystemExit("Sign in to Plaud in Open Pin first")
-    files, migrated = list_recordings(cloud.cloud_api)
+    raw = {}
+    files, migrated = list_recordings(cloud.cloud_api, on_item=raw.__setitem__)
     if not migrated:
         raise SystemExit("This importer requires Plaud 4.0")
     index = {recording_key(f["id"]): f for f in files}
@@ -153,14 +241,23 @@ def main():
     titles = {sid: f["filename"] for sid, f in matched.items() if f["filename"] != f["id"]}
     if titles:
         cloud.update_config(lambda c: merge_cloud_titles(c, titles))
-    stats = Counter(matched=len(matched), cloud_titles=len(titles))
+    stats = Counter(with_folder=0, with_tags=0, labels_added=0, matched=len(matched), cloud_titles=len(titles))
     print(dict(stats), flush=True)
     for sid, item in matched.items():
         try:
             path = cloud.TRANSCRIPTS_DIR / (sid + ".json")
             if path.is_symlink():
                 raise ValueError("Unexpected link")
-            backfill(cloud.cloud_api, path, item, stats)
+            detail = {}
+            fid = item["id"]
+            try:
+                detail = cloud.cloud_api("/file-app/v4/files/detail/" + quote(fid, safe=""))["data"]
+                backfill(cloud.cloud_api, path, item, stats, detail)
+            except Exception as exc:
+                stats["content_" + type(exc).__name__] += 1
+                detail = detail or {}
+            labels = organization(raw[fid], detail, stats)
+            import_labels(cloud, sid, path, labels, stats)
         except Exception as exc:
             stats[type(exc).__name__] += 1
     print(dict(stats))

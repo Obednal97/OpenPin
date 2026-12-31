@@ -34,3 +34,28 @@ class MetadataTest(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), dict(text="local", summary="Notes"))
             read.assert_called_once_with("SUMMARY")
             api.assert_called_once()
+
+    def test_folder_and_tags(self):
+        from scripts.import_plaud_metadata import organization
+
+        stats = Counter()
+        item = {"parent_folder": {"name": "Work"}, "tags": [{"name": "Call"}]}
+        detail = {"node": {"folder": {"name": "Recording"}, "tags": ["Call"]}}
+        self.assertEqual(organization(item, detail, stats), ["📁 Work", "Call"])
+        self.assertEqual(organization({}, {"node": {"folder": {"name": "Recording"}}}, stats), [])
+        self.assertEqual(organization({"tag_ids": ["12"]}, {}, stats), [])
+        self.assertEqual(stats["unresolved_tags"], 1)
+
+    def test_local_tags_and_limits(self):
+        from scripts.import_plaud_metadata import merge_labels
+
+        config = {"recording_tags": {"sid": ["Local"]}}
+        stats = Counter()
+        for _ in range(2):
+            result = merge_labels(config, "sid", ["LOCAL", "📁 Work", "a" * 41], ["Old"], stats)
+            self.assertEqual(result, ["Local", "Old", "📁 Work"])
+        self.assertEqual(stats["labels_added"], 1)
+        self.assertEqual(stats["invalid_labels"], 2)
+        result = merge_labels(config, "sid", list(map(str, range(18))), [], stats)
+        self.assertEqual(len(result), 20)
+        self.assertEqual(stats["over_limit"], 1)
