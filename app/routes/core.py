@@ -97,6 +97,9 @@ def serve_audio(filename):
         abort(404)
 
     full_path = _find_local_audio(filename)
+    # The bundled player requests <session_id>.ogg even for cloud MP3s.
+    if full_path is None and filename.startswith("cloud_") and filename.endswith(".ogg"):
+        full_path = _find_local_audio(filename[:-4] + ".mp3")
     if full_path is None:
         # Fall back to Google Drive streaming for cloud-only recordings
         session_id = Path(filename).stem

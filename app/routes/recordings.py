@@ -1,9 +1,11 @@
 """Recordings and transcripts routes."""
 
 import json
+import re
 import shutil
 import subprocess
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request
@@ -188,6 +190,21 @@ def list_recordings():
     return jsonify(collect_recordings())
 
 
+@lru_cache(maxsize=2048)
+def _mp3_duration(path, mtime_ns, size):
+    """Probe each version once. macOS ships afinfo even without FFmpeg."""
+    try:
+        info = subprocess.run(
+            ["/usr/bin/afinfo", str(path)], capture_output=True, timeout=5, check=True
+        )
+        match = re.search(rb"estimated duration:\s*([0-9.]+)", info.stdout, re.I)
+        if match:
+            return float(match[1])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return 0.0
+
+
 def collect_recordings() -> list[dict]:
     """Every recording the app lists, newest first: what ``GET /recordings`` returns.
 
@@ -205,15 +222,23 @@ def collect_recordings() -> list[dict]:
 
     for rec_dir in all_dirs:
         rec_dir.mkdir(exist_ok=True)
-        for f in sorted(rec_dir.glob("*.ogg"), reverse=True):
+        # Prefer the original Ogg when both representations exist.
+        candidates = sorted(rec_dir.glob("*.ogg"), reverse=True)
+        candidates.extend(rec_dir.glob("cloud_*.mp3"))
+        for f in candidates:
+            if f.is_symlink() or not f.is_file():
+                continue
             if is_auxiliary_stem(f.stem):
                 continue  # crop backup / temp file, not a recording
             if f.stem in complete_ids:
                 continue  # Already seen from another directory
             complete_ids.add(f.stem)
-            size = f.stat().st_size
-            raw_audio_size = max(size - 2000, 0)
-            duration = raw_audio_size / 80 * 0.02
+            stat = f.stat()
+            size = stat.st_size
+            if f.suffix == ".mp3":
+                duration = _mp3_duration(f, stat.st_mtime_ns, size)
+            else:
+                duration = max(size - 2000, 0) / 80 * 0.02
 
             rec_date = extract_recording_date(f.stem)
             if rec_date is None:
@@ -457,7 +482,7 @@ def export_recording():
     except InvalidSessionIdError as e:
         return _invalid(e)
 
-    ogg_path = _find_recording(session_id)
+    ogg_path = _find_recording(session_id) or _find_recording(session_id, "mp3")
     if not ogg_path:
         return jsonify({"error": "Recording not found"}), 404
 
@@ -466,6 +491,10 @@ def export_recording():
     custom_name = config.get("recording_names", {}).get(session_id, session_id)
     safe_name = custom_name.replace("/", "-").replace(":", "-").replace("\\", "-")
     mp3_path = downloads_dir / f"{safe_name}.mp3"
+
+    if ogg_path.suffix == ".mp3":
+        shutil.copy2(ogg_path, mp3_path)
+        return jsonify({"path": str(mp3_path), "size": mp3_path.stat().st_size})
 
     # Ensure FFmpeg is available (downloads on first use if needed)
     ffmpeg = ensure_ffmpeg()
@@ -860,7 +889,7 @@ def move_recordings():
     moved = []
     errors = []
     for sid in session_ids:
-        src_path = _find_recording(sid)
+        src_path = _find_recording(sid) or _find_recording(sid, "mp3")
         if not src_path:
             errors.append({"session_id": sid, "error": "Not found"})
             continue
