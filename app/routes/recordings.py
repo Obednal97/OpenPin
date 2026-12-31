@@ -926,6 +926,31 @@ def load_transcript(session_id) -> dict | None:
     return transcripts.load(TRANSCRIPTS_DIR / f"{session_id}.json")
 
 
+@bp.route("/transcripts/plaud-card", methods=["POST"])
+def plaud_card():
+    from app.state import cloud, plaud_cards
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict) or not isinstance(body.get("content_id"), str):
+        return jsonify({"image": None}), 400
+    try:
+        sid = validate_session_id(body.get("session_id"))
+    except InvalidSessionIdError:
+        return jsonify({"image": None}), 400
+    cfg = load_config()
+    fid = cfg.get("cloud_file_ids", {}).get(sid)
+    image = None
+    if fid and sid not in cfg.get("deleted_ids", []) and cloud.is_logged_in():
+        try:
+            image = plaud_cards.get_card(cloud.cloud_api, fid, body["content_id"])
+        except Exception:
+            # Network exceptions can contain signed URLs. Keep the text usable.
+            pass
+    response = jsonify({"image": image})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @bp.route("/transcripts/plaud-native")
 def plaud_native():
     """Fetch large cloud versions only when the Plaud tab is opened."""

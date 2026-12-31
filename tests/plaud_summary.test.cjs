@@ -16,3 +16,8 @@ test('zero, invalid timestamps, normal links and punctuation', () => {
   const input = '[link](https://example.org) [](plaud://source?start_time=0)[](plaud://source?start_time=-1)[](plaud://source?start_time=9000).';
   assert.equal(parts(input, 5, x => String(x.seconds)), '[link](https://example.org) 0.');
 });
+
+test('card references use content ids, never an arbitrary URL', () => {
+  const input = '[](plaud://image?type=summaryCard&id=c_0123)![alt](plaud://image?id=https://example.com)';
+  assert.equal(parts(input, 1, item => item.image), 'c_0123alt');
+});

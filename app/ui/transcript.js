@@ -781,7 +781,10 @@ function plaudSummaryParts(text, duration, emit) {
   return text.replace(/!?\[([^\]\n]*)\]\(plaud:\/\/(image|highlight-card|source)\??([^()\n]*)\)/gi,
     (_, label, kind, query) => {
       const params = new URLSearchParams(query.replace(/&amp;/g, '&'));
-      if (kind.toLowerCase() === 'image') return label;
+      if (kind.toLowerCase() === 'image') {
+        const image = params.get('id');
+        return /^c_[a-zA-Z0-9_-]{1,160}$/.test(image) ? emit({ image, label }) : label;
+      }
       if (kind.toLowerCase() === 'highlight-card') {
         return emit({ title: params.get('title') || label, detail: params.get('detail') || '' });
       }
@@ -793,7 +796,49 @@ function plaudSummaryParts(text, duration, emit) {
     });
 }
 
-function renderPlaudSummary(container, text, duration) {
+function plaudCardElement(sid, item) {
+  const box = document.createElement('span');
+  box.style.cssText = 'display:block;margin:12px 0';
+  const fallback = document.createElement('button');
+  fallback.type = 'button';
+  box.append(fallback);
+  const load = async () => {
+    fallback.disabled = true;
+    fallback.textContent = 'Loading Plaud card…';
+    const retry = () => {
+      fallback.disabled = false;
+      fallback.textContent = 'Plaud card unavailable · Retry';
+    };
+    try {
+      const result = await window.plaud.plaudCard(sid, item.image);
+      if (!/^data:image\/(png|jpeg|webp|gif);base64,/.test(result?.image)) return retry();
+      const img = document.createElement('img');
+      img.alt = item.label || 'Plaud summary card';
+      img.style.cssText = 'display:block;max-width:100%;height:auto;border-radius:12px;cursor:zoom-in';
+      img.onload = () => box.replaceChildren(img);
+      img.onerror = retry;
+      img.onclick = () => {
+        const dialog = document.createElement('dialog');
+        dialog.style.cssText = 'padding:0;border:0;max-width:96vw;max-height:94vh;cursor:zoom-out';
+        const full = img.cloneNode();
+        full.style.cssText = 'display:block;max-width:96vw;max-height:94vh;object-fit:contain';
+        dialog.append(full);
+        dialog.onclick = () => dialog.close();
+        dialog.onclose = () => dialog.remove();
+        document.body.append(dialog);
+        dialog.showModal();
+      };
+      img.src = result.image;
+    } catch {
+      retry();
+    }
+  };
+  fallback.onclick = load;
+  load();
+  return box;
+}
+
+function renderPlaudSummary(container, text, duration, sid) {
   const annotations = [];
   let prefix = 'PlaudInline';
   while (text.includes(prefix)) prefix += 'X';
@@ -815,7 +860,9 @@ function renderPlaudSummary(container, text, duration) {
       if (i % 2 === 0) return output.append(piece);
       const item = annotations[Number(piece) - 1];
       if (!item) return;
-      if (item.seconds !== undefined) {
+      if (item.image) {
+        output.append(plaudCardElement(sid, item));
+      } else if (item.seconds !== undefined) {
         const jump = document.createElement('button');
         jump.type = 'button';
         jump.className = 'segment-time';
@@ -862,7 +909,7 @@ async function renderPlaudNative(container, sid, duration) {
       const value = data[kind];
       body.style.whiteSpace = kind === 'summary' ? 'normal' : 'pre-wrap';
       if (kind === 'summary' && typeof value === 'string') {
-        renderPlaudSummary(body, value, duration);
+        renderPlaudSummary(body, value, duration, sid);
         return;
       }
       const chapters = kind === 'outline' || kind === 'mark_memo';
@@ -1573,7 +1620,7 @@ function renderEditableSummary(container, t, sessionId, rec) {
   let editing = false;
   // Stored in label form; shown, and edited, with the speakers' names
   const render = () => {
-    renderPlaudSummary(container, applySpeakerNames(t.summary, _txNames(t)), rec?.duration || t.duration);
+    renderPlaudSummary(container, applySpeakerNames(t.summary, _txNames(t)), rec?.duration || t.duration, sessionId);
     // Add edit hint
     const editHint = document.createElement('button');
     editHint.className = 'summary-edit-btn';
