@@ -330,6 +330,10 @@ def sync_metadata(cloud, matched, raw):
             with get_transcript_lock(sid):
                 if not path.is_symlink() and active():
                     import_labels(cloud, sid, path, labels, stats)
+            if path.is_file() and not path.is_symlink() and active():
+                from app.state.plaud_notes import sync_note
+
+                sync_note(cloud.cloud_api, cloud.load_config(), sid, json.loads(path.read_text(encoding="utf-8")), stats)
         except Exception as exc:
             stats[type(exc).__name__] += 1
     return dict(stats)

@@ -301,6 +301,10 @@ function openTranscript(sessionId, autoPlay = false) {
         <span>Export</span>
       </button>
       <div id="export-dropdown" class="export-dropdown hidden">
+        ${t?.has_plaud_native ? `
+        <button class="export-option" data-format="vault">Obsidian / LifeOS…</button>
+        <button class="export-option" data-format="vault-auto">Sync all notes to…</button>
+        <button class="export-option" data-format="vault-stop">Stop note sync</button>` : ''}
         <button class="export-option" data-format="md">Markdown (.md)</button>
         <button class="export-option" data-format="txt">Plain text (.txt)</button>
         <button class="export-option" data-format="pdf">PDF (.pdf)</button>
@@ -410,6 +414,24 @@ function openTranscript(sessionId, autoPlay = false) {
         e.stopPropagation();
         const format = opt.dataset.format;
         exportDropdown.classList.add('hidden');
+        if (format === 'vault' || format === 'vault-auto' || format === 'vault-stop') {
+          try {
+            const stop = format === 'vault-stop';
+            const root = stop ? null : await window.plaud.selectDirectory();
+            if (!stop && !root) return;
+            const result = await window.plaud.plaudNotes({
+              session_id: sessionId, root, auto: format === 'vault-auto', stop,
+            });
+            if (result.error) throw new Error();
+            if (stop) toast('Automatic Markdown export off', 'success');
+            else if (result.notes_edited) toast('Local edits preserved. Note skipped.', 'info');
+            else if (result.cards_unavailable) toast('Note saved. Some images unavailable.', 'info');
+            else toast(format === 'vault-auto' ? 'Saved. All Plaud notes will sync to OpenPin/' : 'Saved in OpenPin/', 'success');
+          } catch {
+            toast('Could not export Plaud notes. Check folder access.', 'error');
+          }
+          return;
+        }
 
         const isSum = app.activeTab === 'summary' && t.summary;
         const label = isSum ? 'Summary' : 'Transcript';
@@ -814,7 +836,7 @@ function plaudCardElement(sid, item) {
       if (!/^data:image\/(png|jpeg|webp|gif);base64,/.test(result?.image)) return retry();
       const img = document.createElement('img');
       img.alt = item.label || 'Plaud summary card';
-      img.style.cssText = 'display:block;max-width:100%;height:auto;border-radius:12px;cursor:zoom-in';
+      img.style.cssText = 'display:block;width:auto;max-width:min(100%,520px);max-height:210px;object-fit:contain;border-radius:12px;cursor:zoom-in';
       img.onload = () => box.replaceChildren(img);
       img.onerror = retry;
       img.onclick = () => {
