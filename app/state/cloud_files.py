@@ -82,3 +82,19 @@ def audio_url(api, fid, migrated):
 def recording_key(fid):
     """Migrated legacy IDs gain an of_ prefix. Native f_ IDs keep theirs."""
     return str(fid).removeprefix("of_")
+
+
+def merge_cloud_titles(config, titles):
+    """Fill missing titles; follow remote renames only while the local title is unchanged."""
+    names = config.setdefault("recording_names", {})
+    previous = config.setdefault("plaud_imported_titles", {})
+    deleted = set(config.get("deleted_ids", []))
+    for sid, title in titles.items():
+        if sid in deleted or not isinstance(title, str) or not title.strip():
+            continue
+        if sid in previous:
+            if names.get(sid) != previous[sid]:
+                continue
+        elif names.get(sid):
+            continue
+        names[sid] = previous[sid] = title.strip()

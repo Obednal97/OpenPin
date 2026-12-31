@@ -14,7 +14,7 @@ from pathlib import Path
 
 import requests as http_requests
 
-from app.state.cloud_files import audio_url, list_recordings, recording_key
+from app.state.cloud_files import audio_url, list_recordings, merge_cloud_titles, recording_key
 from app.utils import pairing_store
 from app.utils.audio import unwrap_ogg_to_raw_opus, wrap_opus_ogg
 from app.utils.config import load_config, update_config
@@ -963,6 +963,18 @@ def download_cloud_recordings():
 
         except Exception as e:
             results.append({"session_id": session_id, "status": f"error: {e}", "cloud_name": name})
+
+    if migrated:
+        # Keep the original display title (including punctuation), independent
+        # of the sanitized filename. Include earlier downloads on the next sync.
+        titles_by_id = {f["id"]: f["filename"] for f in files if f["filename"] != f["id"]}
+        titles = {
+            row["session_id"]: titles_by_id[cloud_file_ids[row["session_id"]]]
+            for row in results
+            if row["status"] in ("new", "exists") and cloud_file_ids.get(row["session_id"]) in titles_by_id
+        }
+        if titles:
+            update_config(lambda c: merge_cloud_titles(c, titles))
 
     if results and all(row["status"] not in ("new", "exists") for row in results):
         raise ValueError("Plaud returned recordings but none could be downloaded. Try again later.")
