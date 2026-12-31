@@ -776,6 +776,66 @@ function openTranscript(sessionId, autoPlay = false) {
   });
 }
 
+// Display Plaud annotations without changing the editable Markdown or opening custom URLs.
+function plaudSummaryParts(text, duration, emit) {
+  return text.replace(/!?\[([^\]\n]*)\]\(plaud:\/\/(image|highlight-card|source)\??([^()\n]*)\)/gi,
+    (_, label, kind, query) => {
+      const params = new URLSearchParams(query.replace(/&amp;/g, '&'));
+      if (kind.toLowerCase() === 'image') return label;
+      if (kind.toLowerCase() === 'highlight-card') {
+        return emit({ title: params.get('title') || label, detail: params.get('detail') || '' });
+      }
+      const raw = params.get('start_time');
+      if (!raw || !/^\d+$/.test(raw)) return label;
+      const seconds = Number(raw) / 1000;
+      if (!Number.isFinite(seconds) || (duration > 0 && seconds > duration)) return label;
+      return emit({ seconds });
+    });
+}
+
+function renderPlaudSummary(container, text, duration) {
+  const annotations = [];
+  let prefix = 'PlaudInline';
+  while (text.includes(prefix)) prefix += 'X';
+  const markdown = plaudSummaryParts(text, duration, (item) => {
+    annotations.push(item);
+    return prefix + annotations.length + 'End';
+  });
+  container.innerHTML = renderMarkdown(markdown);
+  if (!annotations.length) return;
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) {
+    if (walker.currentNode.data.includes(prefix)) nodes.push(walker.currentNode);
+  }
+  for (const node of nodes) {
+    const pieces = node.data.split(new RegExp(prefix + '([0-9]+)End', 'g'));
+    const output = document.createDocumentFragment();
+    pieces.forEach((piece, i) => {
+      if (i % 2 === 0) return output.append(piece);
+      const item = annotations[Number(piece) - 1];
+      if (!item) return;
+      if (item.seconds !== undefined) {
+        const jump = document.createElement('button');
+        jump.type = 'button';
+        jump.className = 'segment-time';
+        jump.textContent = formatTime(Math.floor(item.seconds), item.seconds >= 3600);
+        jump.setAttribute('aria-label', 'Play from ' + jump.textContent);
+        jump.onclick = () => {
+          dom.audioEl.currentTime = item.seconds;
+          dom.audioEl.play().catch(() => {});
+        };
+        output.append(' ', jump);
+      } else {
+        const title = document.createElement('strong');
+        title.textContent = item.title;
+        output.append(title, item.detail ? ' · ' + item.detail : '');
+      }
+    });
+    node.replaceWith(output);
+  }
+}
+
 async function renderPlaudNative(container, sid, duration) {
   const panel = document.createElement('div');
   panel.textContent = 'Loading Plaud…';
@@ -800,6 +860,11 @@ async function renderPlaudNative(container, sid, duration) {
       body.replaceChildren();
       const kind = picker.value;
       const value = data[kind];
+      body.style.whiteSpace = kind === 'summary' ? 'normal' : 'pre-wrap';
+      if (kind === 'summary' && typeof value === 'string') {
+        renderPlaudSummary(body, value, duration);
+        return;
+      }
       const chapters = kind === 'outline' || kind === 'mark_memo';
       function append(entry, depth = 0) {
         if (depth > 10 || entry == null) return;
@@ -1508,7 +1573,7 @@ function renderEditableSummary(container, t, sessionId, rec) {
   let editing = false;
   // Stored in label form; shown, and edited, with the speakers' names
   const render = () => {
-    container.innerHTML = renderMarkdown(applySpeakerNames(t.summary, _txNames(t)));
+    renderPlaudSummary(container, applySpeakerNames(t.summary, _txNames(t)), rec?.duration || t.duration);
     // Add edit hint
     const editHint = document.createElement('button');
     editHint.className = 'summary-edit-btn';
