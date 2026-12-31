@@ -926,6 +926,18 @@ def load_transcript(session_id) -> dict | None:
     return transcripts.load(TRANSCRIPTS_DIR / f"{session_id}.json")
 
 
+@bp.route("/transcripts/plaud-native")
+def plaud_native():
+    """Fetch large cloud versions only when the Plaud tab is opened."""
+    try:
+        sid = validate_session_id(request.args.get("session_id"))
+    except InvalidSessionIdError:
+        return jsonify({"error": "Invalid session"}), 400
+    if sid in load_config().get("deleted_ids", []):
+        return jsonify({}), 404
+    return jsonify((load_transcript(sid) or {}).get("plaud_native", {}))
+
+
 def transcript_item(session_id, data: dict, profile: str) -> dict:
     """One ``GET /transcripts`` item. ``profile`` is ``speakers.profile_name() or ""``."""
     labels = list({s.get("speaker", "") for s in data.get("segments", []) if s.get("speaker")})
@@ -948,6 +960,7 @@ def transcript_item(session_id, data: dict, profile: str) -> dict:
         "stored_speaker_names": sn.stored_names(data),
         "speaker_name_sources": name_sources,
         "speaker_names_cleared": bool(data.get("speaker_names_cleared")),
+        "has_plaud_native": bool(data.get("plaud_native")),
         "summary": data.get("summary", ""),
         "summary_stale": bool(data.get("summary_stale", False)),
         "auto_title": data.get("auto_title", ""),

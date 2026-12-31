@@ -753,7 +753,16 @@ function openTranscript(sessionId, autoPlay = false) {
   // Re-opening the recording that's already on screen (a background refresh)
   // keeps the Coaching tab.
   const tabsEl = $('#transcript-tabs');
-  tabsEl.classList.toggle('hidden', !hasTranscriptText);
+  tabsEl.querySelector('[data-tab="plaud"]')?.remove();
+  if (t?.has_plaud_native) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.tab = 'plaud';
+    btn.className = 'transcript-tab';
+    btn.textContent = 'Plaud';
+    tabsEl.append(btn);
+  }
+  tabsEl.classList.toggle('hidden', !hasTranscriptText && !t?.has_plaud_native);
   if (reopening && app.activeTab === 'coaching' && hasTranscriptText) {
     showTranscriptTab('coaching', sessionId, rec, t);
   } else if (hasSummary) {
@@ -767,6 +776,72 @@ function openTranscript(sessionId, autoPlay = false) {
   });
 }
 
+async function renderPlaudNative(container, sid, duration) {
+  const panel = document.createElement('div');
+  panel.textContent = 'Loading Plaud…';
+  container.replaceChildren(panel);
+  try {
+    const data = await window.plaud.plaudNative(sid);
+    if (!panel.isConnected) return;
+    if (!data || data.error) throw new Error();
+    const picker = document.createElement('select');
+    picker.className = 'settings-select';
+    picker.setAttribute('aria-label', 'Plaud content');
+    for (const [key, title] of Object.entries({
+      transcript: 'Original transcript', polished_transcript: 'Polished transcript',
+      summary: 'Plaud summary', outline: 'Outline', mark_memo: 'Marks', keywords: 'Keywords',
+    })) {
+      if (data[key] && (!Array.isArray(data[key]) || data[key].length)) picker.add(new Option(title, key));
+    }
+    const body = document.createElement('div');
+    body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;margin-top:16px';
+    panel.replaceChildren(picker, body);
+    function draw() {
+      body.replaceChildren();
+      const kind = picker.value;
+      const value = data[kind];
+      const chapters = kind === 'outline' || kind === 'mark_memo';
+      function append(entry, depth = 0) {
+        if (depth > 10 || entry == null) return;
+        if (Array.isArray(entry)) {
+          for (const child of entry) append(child, depth + 1);
+          return;
+        }
+        const obj = typeof entry === 'object' ? entry : { text: String(entry) };
+        const row = document.createElement('div');
+        row.style.marginBottom = '12px';
+        const ms = obj.timestamp ?? obj.start_time ?? obj.startTime ?? obj.start_ms ?? obj.start ?? obj.begin;
+        if (chapters && Number.isFinite(ms) && ms >= 0 && ms / 1000 <= duration) {
+          const jump = document.createElement('button');
+          jump.type = 'button';
+          jump.textContent = formatTime(ms / 1000);
+          jump.onclick = () => { dom.audioEl.currentTime = ms / 1000; };
+          row.append(jump, ' ');
+        }
+        const speaker = obj.speaker;
+        if (speaker != null) row.append(String(speaker) + ' · ');
+        const parts = [obj.title ?? obj.heading ?? obj.name ?? obj.topic,
+          obj.text ?? obj.content ?? obj.ai_content ?? obj.markdown ?? obj.summary ?? obj.memo ?? obj.keyword];
+        if (kind === 'mark_memo' && obj.mark_type != null) row.append('Mark ' + obj.mark_type + ' ');
+        for (const part of parts) {
+          if (typeof part === 'string') row.append(part + '\n');
+        }
+        if (row.childNodes.length) body.append(row);
+        for (const child of [...parts, obj.children, obj.items, obj.chapters, obj.outline, obj.data,
+          obj.segments, obj.transcript, obj.sections, obj.blocks, obj.paragraphs, obj.keywords]) {
+          if (child && typeof child === 'object') append(child, depth + 1);
+        }
+      }
+      append(value);
+      if (!body.childNodes.length) body.textContent = JSON.stringify(value, null, 2) || 'No Plaud content';
+    }
+    picker.onchange = draw;
+    draw();
+  } catch {
+    panel.textContent = 'Could not load Plaud content. Reopen this tab to retry.';
+  }
+}
+
 function showTranscriptTab(tabName, sessionId, rec, t) {
   const segContainer = $('#transcript-segments');
   const sumContainer = $('#transcript-summary');
@@ -778,6 +853,7 @@ function showTranscriptTab(tabName, sessionId, rec, t) {
   let shown = 'transcript';
   if (tabName === 'summary' && t && t.summary) shown = 'summary';
   else if (tabName === 'coaching' && hasText) shown = 'coaching';
+  else if (tabName === 'plaud' && t?.has_plaud_native) shown = 'plaud';
   app.activeTab = shown;
 
   tabsEl.querySelectorAll('.transcript-tab').forEach((tab) => {
@@ -786,9 +862,20 @@ function showTranscriptTab(tabName, sessionId, rec, t) {
     if (tab.dataset.tab === 'summary') tab.classList.toggle('hidden', !(t && t.summary));
   });
 
+  let native = $('#plaud-native-panel');
+  if (!native) {
+    native = document.createElement('div');
+    native.id = 'plaud-native-panel';
+    native.className = 'transcript-summary';
+    sumContainer.after(native);
+  }
+  native.classList.toggle('hidden', shown !== 'plaud');
+  if (shown === 'plaud') renderPlaudNative(native, sessionId, rec?.duration || t.duration);
+  else native.replaceChildren();
   segContainer.classList.toggle('hidden', shown !== 'transcript');
   sumContainer.classList.toggle('hidden', shown !== 'summary');
   coachContainer.classList.toggle('hidden', shown !== 'coaching');
+  if (shown === 'plaud') return;
   if (shown === 'summary') {
     renderEditableSummary(sumContainer, t, sessionId, rec);
     tabsEl.classList.remove('hidden');

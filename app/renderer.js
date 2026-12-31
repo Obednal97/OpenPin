@@ -1110,7 +1110,7 @@ function _startBgPoll() {
       if (downloaded.length > 0) {
         toast(`Cloud sync: ${downloaded.length} new recording(s)`, 'info');
       }
-      if (downloaded.length || meta.titles_updated || meta.labels_added || meta.transcripts_added || meta.summaries_added) {
+      if (downloaded.length || meta.titles_updated || meta.labels_added || meta.transcripts_added || meta.summaries_added || meta.native_updated) {
         await loadRecordings();
       }
     } catch {}

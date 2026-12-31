@@ -65,13 +65,77 @@ def parse_text(raw, duration):
     return result
 
 
+def decode_body(raw):
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        # Markdown may start with a link, image or quoted paragraph.
+        return raw.strip()
+
+
 def summary_text(raw):
-    if raw.startswith(("{", "[", '"')):
-        value = json.loads(raw)
+    def extract(value, depth=0):
+        if depth > 10:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            return "\n\n".join(filter(None, (extract(x, depth + 1) for x in value)))
         if isinstance(value, dict):
-            value = value.get("ai_content") or value.get("summary") or value.get("content")
-        return value.strip() if isinstance(value, str) else ""
-    return raw.strip()
+            for key in ("ai_content", "summary", "markdown", "content", "text", "data", "blocks", "sections"):
+                result = extract(value.get(key), depth + 1)
+                if result:
+                    return result
+        return ""
+
+    return extract(decode_body(raw))
+
+
+def clean_native(value):
+    """Keep content, never signed delivery links or attachment URLs."""
+    if isinstance(value, list):
+        return [clean_native(v) for v in value]
+    if isinstance(value, dict):
+        return {k: clean_native(v) for k, v in value.items()
+                if not k.lower().endswith(("url", "_link", "url_map", "token"))}
+    if isinstance(value, str) and ("X-Amz-Signature=" in value or "X-Goog-Signature=" in value):
+        return "[attachment]"
+    return value
+
+
+def fetch_native(api, detail, data, stats):
+    native = dict(data.get("plaud_native") or {})
+    versions = dict(data.get("plaud_versions") or {})
+    keywords = (detail.get("meta") or {}).get("keywords")
+    if keywords is not None:
+        native["keywords"] = clean_native(keywords)
+    for kind in ("TRANSCRIPT", "SUMMARY", "POLISHED_TRANSCRIPT", "OUTLINE", "MARK_MEMO"):
+        key = kind.lower()
+        candidates = [o for o in detail.get("objects") or [] if o.get("object_type") == kind
+                      and (str(o.get("task_status")) == "1"
+                           or (kind == "MARK_MEMO" and o.get("task_status") is None))]
+        if kind == "SUMMARY":
+            candidates.sort(key=lambda o: not str(o.get("content_id")).startswith("auto_sum:"))
+        for obj in candidates:
+            version = [obj.get(k) for k in ("content_id", "version_ms", "updated_at")]
+            if native.get(key) and versions.get(key) == version:
+                break
+            try:
+                raw = payload(api, obj)
+                value = clean_native(decode_body(raw))
+                if not value:
+                    stats[key + "_empty"] += 1
+                    continue
+                native[key] = value
+                versions[key] = version
+                break
+            except Exception as exc:
+                stats[key + "_" + type(exc).__name__] += 1
+        if native.get(key):
+            stats["stored_" + key] += 1
+    if native.get("keywords"):
+        stats["stored_keywords"] += 1
+    return native, versions
 
 
 def payload(api, obj):
@@ -184,37 +248,28 @@ def backfill(api, path, item, stats, detail=None, guard=None):
 
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     wants_text = not (data.get("text") or data.get("segments"))
-    if not wants_text and data.get("summary"):
-        return
     if detail is None:
         detail = api("/file-app/v4/files/detail/" + quote(item["id"], safe=""))["data"]
-    objects = detail["objects"]
+    native, versions = fetch_native(api, detail, data, stats)
     additions = {}
-    for kind in ("TRANSCRIPT", "SUMMARY"):
-        if (kind == "TRANSCRIPT" and not wants_text) or (kind == "SUMMARY" and data.get("summary")):
-            continue
-        candidates = [o for o in objects if o.get("object_type") == kind and o.get("task_status") == 1]
-        if kind == "SUMMARY":
-            candidates.sort(key=lambda o: not str(o.get("content_id")).startswith("auto_sum:"))
-        for obj in candidates:
-            try:
-                raw = payload(api, obj)
-                if kind == "TRANSCRIPT":
-                    parsed = parse_text(raw, item["duration"])
-                    if parsed:
-                        additions.update(parsed)
-                        break
-                else:
-                    summary = summary_text(raw)
-                    if summary:
-                        additions["summary"] = summary
-                        break
-            except Exception:
-                stats["content_errors"] += 1
+    if wants_text:
+        for key in ("transcript", "polished_transcript"):
+            if native.get(key):
+                parsed = parse_text(json.dumps(native[key]), item.get("duration", 0))
+                if parsed:
+                    additions.update(parsed)
+                    break
+    if native.get("summary") and not data.get("summary"):
+        summary = summary_text(json.dumps(native["summary"]))
+        if summary:
+            additions["summary"] = summary
+        else:
+            stats["summary_unknown_format"] += 1
     if not (data.get("text") or data.get("segments") or additions.get("text")):
         stats["missing_transcript"] += 1
         return
-    if additions:
+    changed = native != data.get("plaud_native", {}) or versions != data.get("plaud_versions", {})
+    if additions or changed:
         from app.utils.transcript_locks import get_transcript_lock
 
         with get_transcript_lock(path.stem):
@@ -227,8 +282,11 @@ def backfill(api, path, item, stats, detail=None, guard=None):
             for key, value in additions.items():
                 if not data.get(key):
                     data[key] = value
+            if changed:
+                data.update(plaud_native=native, plaud_versions=versions)
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
+            stats["native_updated"] += int(changed)
             stats["transcripts_added"] += int("text" in additions)
             stats["summaries_added"] += int("summary" in additions)
 

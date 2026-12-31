@@ -31,9 +31,11 @@ class MetadataTest(unittest.TestCase):
             path.write_text('{"text":"local"}')
             for _ in range(2):
                 backfill(api, path, {"id": "test"}, Counter())
-            self.assertEqual(json.loads(path.read_text()), dict(text="local", summary="Notes"))
-            read.assert_called_once_with("SUMMARY")
-            api.assert_called_once()
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["text"], "local")
+            self.assertEqual(saved["summary"], "Notes")
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(api.call_count, 2)
 
     def test_folder_and_tags(self):
         from app.state.cloud_metadata import organization
@@ -102,3 +104,44 @@ class MetadataTest(unittest.TestCase):
                 self.assertEqual(json.loads(path.read_text()), data)
                 self.assertEqual(read.call_count, 2)
                 self.assertEqual(audio.read_bytes(), b"untouched")
+
+    def test_native_versions(self):
+        bodies = {
+            "TRANSCRIPT": '[{"content":"original"}]',
+            "POLISHED_TRANSCRIPT": '[{"content":"polished"}]',
+            "SUMMARY": '{"data":{"markdown":"Cloud notes"}}',
+            "OUTLINE": '[{"start_time":1000,"title":"Intro"}]',
+            "MARK_MEMO": '[{"timestamp":2000,"mark_type":1,"picture_link":"private"}]',
+        }
+        objects = [dict(object_type=k, content_url=k, version_ms=1,
+                        task_status=None if k == "MARK_MEMO" else "1") for k in bodies]
+        detail = {"objects": objects, "meta": {"keywords": ["demo"]}}
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "app.state.cloud_metadata.read_content", side_effect=bodies.__getitem__
+        ) as read:
+            path = Path(tmp) / "record.json"
+            path.write_text('{"text":"local", "summary":"edited"}')
+            for _ in range(2):
+                backfill(None, path, {}, Counter(), detail)
+            self.assertEqual(read.call_count, 5)
+            objects[2]["version_ms"] = 2
+            bodies["SUMMARY"] = "[Agenda](example)"
+            backfill(None, path, {}, Counter(), detail)
+            self.assertEqual(read.call_count, 6)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["text"], "local")
+            self.assertEqual(saved["summary"], "edited")
+            native = saved["plaud_native"]
+            self.assertEqual(native["summary"], bodies["SUMMARY"])
+            self.assertEqual(native["keywords"], ["demo"])
+            self.assertEqual(native["polished_transcript"][0]["content"], "polished")
+            self.assertEqual(native["outline"][0]["title"], "Intro")
+            self.assertNotIn("picture_link", native["mark_memo"][0])
+
+    def test_summary_formats(self):
+        from app.state.cloud_metadata import summary_text
+
+        for raw in ('[link](example)', '"quoted" paragraph', '# Notes'):
+            self.assertEqual(summary_text(raw), raw)
+        self.assertEqual(summary_text('{"data":{"markdown":"Cloud notes"}}'), "Cloud notes")
+        self.assertEqual(summary_text('[{"content":"One"},{"text":"Two"}]'), "One\n\nTwo")
