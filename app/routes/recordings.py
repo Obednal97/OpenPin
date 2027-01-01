@@ -1,9 +1,11 @@
 """Recordings and transcripts routes."""
 
 import json
+import re
 import shutil
 import subprocess
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request
@@ -188,6 +190,21 @@ def list_recordings():
     return jsonify(collect_recordings())
 
 
+@lru_cache(maxsize=2048)
+def _mp3_duration(path, mtime_ns, size):
+    """Probe each version once. macOS ships afinfo even without FFmpeg."""
+    try:
+        info = subprocess.run(
+            ["/usr/bin/afinfo", str(path)], capture_output=True, timeout=5, check=True
+        )
+        match = re.search(rb"estimated duration:\s*([0-9.]+)", info.stdout, re.I)
+        if match:
+            return float(match[1])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return 0.0
+
+
 def collect_recordings() -> list[dict]:
     """Every recording the app lists, newest first: what ``GET /recordings`` returns.
 
@@ -205,15 +222,23 @@ def collect_recordings() -> list[dict]:
 
     for rec_dir in all_dirs:
         rec_dir.mkdir(exist_ok=True)
-        for f in sorted(rec_dir.glob("*.ogg"), reverse=True):
+        # Prefer the original Ogg when both representations exist.
+        candidates = sorted(rec_dir.glob("*.ogg"), reverse=True)
+        candidates.extend(rec_dir.glob("cloud_*.mp3"))
+        for f in candidates:
+            if f.is_symlink() or not f.is_file():
+                continue
             if is_auxiliary_stem(f.stem):
                 continue  # crop backup / temp file, not a recording
             if f.stem in complete_ids:
                 continue  # Already seen from another directory
             complete_ids.add(f.stem)
-            size = f.stat().st_size
-            raw_audio_size = max(size - 2000, 0)
-            duration = raw_audio_size / 80 * 0.02
+            stat = f.stat()
+            size = stat.st_size
+            if f.suffix == ".mp3":
+                duration = _mp3_duration(f, stat.st_mtime_ns, size)
+            else:
+                duration = max(size - 2000, 0) / 80 * 0.02
 
             rec_date = extract_recording_date(f.stem)
             if rec_date is None:
@@ -457,7 +482,7 @@ def export_recording():
     except InvalidSessionIdError as e:
         return _invalid(e)
 
-    ogg_path = _find_recording(session_id)
+    ogg_path = _find_recording(session_id) or _find_recording(session_id, "mp3")
     if not ogg_path:
         return jsonify({"error": "Recording not found"}), 404
 
@@ -466,6 +491,10 @@ def export_recording():
     custom_name = config.get("recording_names", {}).get(session_id, session_id)
     safe_name = custom_name.replace("/", "-").replace(":", "-").replace("\\", "-")
     mp3_path = downloads_dir / f"{safe_name}.mp3"
+
+    if ogg_path.suffix == ".mp3":
+        shutil.copy2(ogg_path, mp3_path)
+        return jsonify({"path": str(mp3_path), "size": mp3_path.stat().st_size})
 
     # Ensure FFmpeg is available (downloads on first use if needed)
     ffmpeg = ensure_ffmpeg()
@@ -700,6 +729,11 @@ def delete_recordings():
         cfg["deleted_ids"] = list(dismissed)
 
     update_config(_apply)
+    from app.state.plaud_cache import clear_cards
+
+    ids = load_config().get("cloud_file_ids", {})
+    for sid in gone:
+        clear_cards(ids.get(sid))
     return jsonify(
         {
             "deleted": deleted,
@@ -860,7 +894,7 @@ def move_recordings():
     moved = []
     errors = []
     for sid in session_ids:
-        src_path = _find_recording(sid)
+        src_path = _find_recording(sid) or _find_recording(sid, "mp3")
         if not src_path:
             errors.append({"session_id": sid, "error": "Not found"})
             continue
@@ -897,6 +931,44 @@ def load_transcript(session_id) -> dict | None:
     return transcripts.load(TRANSCRIPTS_DIR / f"{session_id}.json")
 
 
+@bp.route("/transcripts/plaud-card", methods=["POST"])
+def plaud_card():
+    from app.state import cloud, plaud_cache
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict) or not isinstance(body.get("content_id"), str):
+        return jsonify({"image": None}), 400
+    try:
+        sid = validate_session_id(body.get("session_id"))
+    except InvalidSessionIdError:
+        return jsonify({"image": None}), 400
+    cfg = load_config()
+    fid = cfg.get("cloud_file_ids", {}).get(sid)
+    image = None
+    if fid and sid not in cfg.get("deleted_ids", []):
+        try:
+            api = cloud.cloud_api if cloud.is_logged_in() else None
+            image = plaud_cache.cached_card(api, fid, body["content_id"])
+        except Exception:
+            # Network exceptions can contain signed URLs. Keep the text usable.
+            pass
+    response = jsonify({"image": image})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/transcripts/plaud-native")
+def plaud_native():
+    """Fetch large cloud versions only when the Plaud tab is opened."""
+    try:
+        sid = validate_session_id(request.args.get("session_id"))
+    except InvalidSessionIdError:
+        return jsonify({"error": "Invalid session"}), 400
+    if sid in load_config().get("deleted_ids", []):
+        return jsonify({}), 404
+    return jsonify((load_transcript(sid) or {}).get("plaud_native", {}))
+
+
 def transcript_item(session_id, data: dict, profile: str) -> dict:
     """One ``GET /transcripts`` item. ``profile`` is ``speakers.profile_name() or ""``."""
     labels = list({s.get("speaker", "") for s in data.get("segments", []) if s.get("speaker")})
@@ -919,6 +991,7 @@ def transcript_item(session_id, data: dict, profile: str) -> dict:
         "stored_speaker_names": sn.stored_names(data),
         "speaker_name_sources": name_sources,
         "speaker_names_cleared": bool(data.get("speaker_names_cleared")),
+        "has_plaud_native": bool(data.get("plaud_native")),
         "summary": data.get("summary", ""),
         "summary_stale": bool(data.get("summary_stale", False)),
         "auto_title": data.get("auto_title", ""),

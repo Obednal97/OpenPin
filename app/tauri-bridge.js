@@ -389,6 +389,8 @@ window.plaud = {
     apiCall('POST', '/transcribe', { path, model, diarize, language }),
 
   // Data
+  plaudCard: (session_id, content_id) => apiCall('POST', '/transcripts/plaud-card', { session_id, content_id }),
+  plaudNative: (sid) => apiCall('GET', '/transcripts/plaud-native?session_id=' + encodeURIComponent(sid)),
   transcripts: () => apiCall('GET', '/transcripts'),
   recordings: () => apiCall('GET', '/recordings'),
   deleteRecordings: (session_ids) => apiCall('POST', '/recordings/delete', { session_ids }),

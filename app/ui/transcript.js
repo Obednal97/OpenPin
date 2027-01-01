@@ -301,7 +301,7 @@ function openTranscript(sessionId, autoPlay = false) {
         <span>Export</span>
       </button>
       <div id="export-dropdown" class="export-dropdown hidden">
-        <button class="export-option" data-format="md">Markdown (.md)</button>
+          <button class="export-option" data-format="md">Markdown (.md)</button>
         <button class="export-option" data-format="txt">Plain text (.txt)</button>
         <button class="export-option" data-format="pdf">PDF (.pdf)</button>
         <button class="export-option" data-format="json">JSON (.json)</button>
@@ -410,7 +410,6 @@ function openTranscript(sessionId, autoPlay = false) {
         e.stopPropagation();
         const format = opt.dataset.format;
         exportDropdown.classList.add('hidden');
-
         const isSum = app.activeTab === 'summary' && t.summary;
         const label = isSum ? 'Summary' : 'Transcript';
         const customName = app.settings.recording_names?.[sessionId] || t.auto_title || sessionId;
@@ -753,7 +752,16 @@ function openTranscript(sessionId, autoPlay = false) {
   // Re-opening the recording that's already on screen (a background refresh)
   // keeps the Coaching tab.
   const tabsEl = $('#transcript-tabs');
-  tabsEl.classList.toggle('hidden', !hasTranscriptText);
+  tabsEl.querySelector('[data-tab="plaud"]')?.remove();
+  if (t?.has_plaud_native) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.tab = 'plaud';
+    btn.className = 'transcript-tab';
+    btn.textContent = 'Plaud';
+    tabsEl.append(btn);
+  }
+  tabsEl.classList.toggle('hidden', !hasTranscriptText && !t?.has_plaud_native);
   if (reopening && app.activeTab === 'coaching' && hasTranscriptText) {
     showTranscriptTab('coaching', sessionId, rec, t);
   } else if (hasSummary) {
@@ -767,6 +775,184 @@ function openTranscript(sessionId, autoPlay = false) {
   });
 }
 
+// Display Plaud annotations without changing the editable Markdown or opening custom URLs.
+function plaudSummaryParts(text, duration, emit) {
+  return text.replace(/!?\[([^\]\n]*)\]\(plaud:\/\/(image|highlight-card|source)\??([^()\n]*)\)/gi,
+    (_, label, kind, query) => {
+      const params = new URLSearchParams(query.replace(/&amp;/g, '&'));
+      if (kind.toLowerCase() === 'image') {
+        const image = params.get('id');
+        return /^c_[a-zA-Z0-9_-]{1,160}$/.test(image) ? emit({ image, label }) : label;
+      }
+      if (kind.toLowerCase() === 'highlight-card') {
+        return emit({ title: params.get('title') || label, detail: params.get('detail') || '' });
+      }
+      const raw = params.get('start_time');
+      if (!raw || !/^\d+$/.test(raw)) return label;
+      const seconds = Number(raw) / 1000;
+      if (!Number.isFinite(seconds) || (duration > 0 && seconds > duration)) return label;
+      return emit({ seconds });
+    });
+}
+
+function plaudCardElement(sid, item) {
+  const box = document.createElement('span');
+  box.style.cssText = 'display:block;margin:12px 0';
+  const fallback = document.createElement('button');
+  fallback.type = 'button';
+  box.append(fallback);
+  const load = async () => {
+    fallback.disabled = true;
+    fallback.textContent = 'Loading Plaud card…';
+    const retry = () => {
+      fallback.disabled = false;
+      fallback.textContent = 'Plaud card unavailable · Retry';
+    };
+    try {
+      const result = await window.plaud.plaudCard(sid, item.image);
+      if (!/^data:image\/(png|jpeg|webp|gif);base64,/.test(result?.image)) return retry();
+      const img = document.createElement('img');
+      img.alt = item.label || 'Plaud summary card';
+      img.style.cssText = 'display:block;width:auto;max-width:min(100%,520px);max-height:210px;object-fit:contain;border-radius:12px;cursor:zoom-in';
+      img.onload = () => box.replaceChildren(img);
+      img.onerror = retry;
+      img.onclick = () => {
+        const dialog = document.createElement('dialog');
+        dialog.style.cssText = 'padding:0;border:0;max-width:96vw;max-height:94vh;cursor:zoom-out';
+        const full = img.cloneNode();
+        full.style.cssText = 'display:block;max-width:96vw;max-height:94vh;object-fit:contain';
+        dialog.append(full);
+        dialog.onclick = () => dialog.close();
+        dialog.onclose = () => dialog.remove();
+        document.body.append(dialog);
+        dialog.showModal();
+      };
+      img.src = result.image;
+    } catch {
+      retry();
+    }
+  };
+  fallback.onclick = load;
+  load();
+  return box;
+}
+
+function renderPlaudSummary(container, text, duration, sid) {
+  const annotations = [];
+  let prefix = 'PlaudInline';
+  while (text.includes(prefix)) prefix += 'X';
+  const markdown = plaudSummaryParts(text, duration, (item) => {
+    annotations.push(item);
+    return prefix + annotations.length + 'End';
+  });
+  container.innerHTML = renderMarkdown(markdown);
+  if (!annotations.length) return;
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) {
+    if (walker.currentNode.data.includes(prefix)) nodes.push(walker.currentNode);
+  }
+  for (const node of nodes) {
+    const pieces = node.data.split(new RegExp(prefix + '([0-9]+)End', 'g'));
+    const output = document.createDocumentFragment();
+    pieces.forEach((piece, i) => {
+      if (i % 2 === 0) return output.append(piece);
+      const item = annotations[Number(piece) - 1];
+      if (!item) return;
+      if (item.image) {
+        output.append(plaudCardElement(sid, item));
+      } else if (item.seconds !== undefined) {
+        const jump = document.createElement('button');
+        jump.type = 'button';
+        jump.className = 'segment-time';
+        jump.textContent = formatTime(Math.floor(item.seconds), item.seconds >= 3600);
+        jump.setAttribute('aria-label', 'Play from ' + jump.textContent);
+        jump.onclick = () => {
+          dom.audioEl.currentTime = item.seconds;
+          dom.audioEl.play().catch(() => {});
+        };
+        output.append(' ', jump);
+      } else {
+        const title = document.createElement('strong');
+        title.textContent = item.title;
+        output.append(title, item.detail ? ' · ' + item.detail : '');
+      }
+    });
+    node.replaceWith(output);
+  }
+}
+
+async function renderPlaudNative(container, sid, duration) {
+  const panel = document.createElement('div');
+  panel.textContent = 'Loading Plaud…';
+  container.replaceChildren(panel);
+  try {
+    const data = await window.plaud.plaudNative(sid);
+    if (!panel.isConnected) return;
+    if (!data || data.error) throw new Error();
+    const picker = document.createElement('select');
+    picker.className = 'settings-select';
+    picker.setAttribute('aria-label', 'Plaud content');
+    for (const [key, title] of Object.entries({
+      transcript: 'Original transcript', polished_transcript: 'Polished transcript',
+      summary: 'Plaud summary', outline: 'Outline', mark_memo: 'Marks', keywords: 'Keywords',
+    })) {
+      if (data[key] && (!Array.isArray(data[key]) || data[key].length)) picker.add(new Option(title, key));
+    }
+    const body = document.createElement('div');
+    body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;margin-top:16px';
+    panel.replaceChildren(picker, body);
+    function draw() {
+      body.replaceChildren();
+      const kind = picker.value;
+      const value = data[kind];
+      body.style.whiteSpace = kind === 'summary' ? 'normal' : 'pre-wrap';
+      if (kind === 'summary' && typeof value === 'string') {
+        renderPlaudSummary(body, value, duration, sid);
+        return;
+      }
+      const chapters = kind === 'outline' || kind === 'mark_memo';
+      function append(entry, depth = 0) {
+        if (depth > 10 || entry == null) return;
+        if (Array.isArray(entry)) {
+          for (const child of entry) append(child, depth + 1);
+          return;
+        }
+        const obj = typeof entry === 'object' ? entry : { text: String(entry) };
+        const row = document.createElement('div');
+        row.style.marginBottom = '12px';
+        const ms = obj.timestamp ?? obj.start_time ?? obj.startTime ?? obj.start_ms ?? obj.start ?? obj.begin;
+        if (chapters && Number.isFinite(ms) && ms >= 0 && ms / 1000 <= duration) {
+          const jump = document.createElement('button');
+          jump.type = 'button';
+          jump.textContent = formatTime(ms / 1000);
+          jump.onclick = () => { dom.audioEl.currentTime = ms / 1000; };
+          row.append(jump, ' ');
+        }
+        const speaker = obj.speaker;
+        if (speaker != null) row.append(String(speaker) + ' · ');
+        const parts = [obj.title ?? obj.heading ?? obj.name ?? obj.topic,
+          obj.text ?? obj.content ?? obj.ai_content ?? obj.markdown ?? obj.summary ?? obj.memo ?? obj.keyword];
+        if (kind === 'mark_memo' && obj.mark_type != null) row.append('Mark ' + obj.mark_type + ' ');
+        for (const part of parts) {
+          if (typeof part === 'string') row.append(part + '\n');
+        }
+        if (row.childNodes.length) body.append(row);
+        for (const child of [...parts, obj.children, obj.items, obj.chapters, obj.outline, obj.data,
+          obj.segments, obj.transcript, obj.sections, obj.blocks, obj.paragraphs, obj.keywords]) {
+          if (child && typeof child === 'object') append(child, depth + 1);
+        }
+      }
+      append(value);
+      if (!body.childNodes.length) body.textContent = JSON.stringify(value, null, 2) || 'No Plaud content';
+    }
+    picker.onchange = draw;
+    draw();
+  } catch {
+    panel.textContent = 'Could not load Plaud content. Reopen this tab to retry.';
+  }
+}
+
 function showTranscriptTab(tabName, sessionId, rec, t) {
   const segContainer = $('#transcript-segments');
   const sumContainer = $('#transcript-summary');
@@ -778,6 +964,7 @@ function showTranscriptTab(tabName, sessionId, rec, t) {
   let shown = 'transcript';
   if (tabName === 'summary' && t && t.summary) shown = 'summary';
   else if (tabName === 'coaching' && hasText) shown = 'coaching';
+  else if (tabName === 'plaud' && t?.has_plaud_native) shown = 'plaud';
   app.activeTab = shown;
 
   tabsEl.querySelectorAll('.transcript-tab').forEach((tab) => {
@@ -786,9 +973,20 @@ function showTranscriptTab(tabName, sessionId, rec, t) {
     if (tab.dataset.tab === 'summary') tab.classList.toggle('hidden', !(t && t.summary));
   });
 
+  let native = $('#plaud-native-panel');
+  if (!native) {
+    native = document.createElement('div');
+    native.id = 'plaud-native-panel';
+    native.className = 'transcript-summary';
+    sumContainer.after(native);
+  }
+  native.classList.toggle('hidden', shown !== 'plaud');
+  if (shown === 'plaud') renderPlaudNative(native, sessionId, rec?.duration || t.duration);
+  else native.replaceChildren();
   segContainer.classList.toggle('hidden', shown !== 'transcript');
   sumContainer.classList.toggle('hidden', shown !== 'summary');
   coachContainer.classList.toggle('hidden', shown !== 'coaching');
+  if (shown === 'plaud') return;
   if (shown === 'summary') {
     renderEditableSummary(sumContainer, t, sessionId, rec);
     tabsEl.classList.remove('hidden');
@@ -1421,7 +1619,7 @@ function renderEditableSummary(container, t, sessionId, rec) {
   let editing = false;
   // Stored in label form; shown, and edited, with the speakers' names
   const render = () => {
-    container.innerHTML = renderMarkdown(applySpeakerNames(t.summary, _txNames(t)));
+    renderPlaudSummary(container, applySpeakerNames(t.summary, _txNames(t)), rec?.duration || t.duration, sessionId);
     // Add edit hint
     const editHint = document.createElement('button');
     editHint.className = 'summary-edit-btn';

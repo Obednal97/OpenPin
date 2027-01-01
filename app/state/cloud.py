@@ -14,6 +14,7 @@ from pathlib import Path
 
 import requests as http_requests
 
+from app.state.cloud_files import audio_url, list_recordings, recording_key
 from app.utils import pairing_store
 from app.utils.audio import unwrap_ogg_to_raw_opus, wrap_opus_ogg
 from app.utils.config import load_config, update_config
@@ -828,22 +829,26 @@ def _resolve_cloud_session_id(date_str, filename, rec_dir, dismissed, cloud_file
     return sid
 
 
+_download_lock = threading.Lock()
+
+
+def download_cloud_recordings():
+    """Prevent timer and manual sync from writing the same download concurrently."""
+    if not _download_lock.acquire(blocking=False):
+        return {"files": [], "message": "Cloud sync already running"}
+    try:
+        return _download_cloud_recordings()
+    finally:
+        _download_lock.release()
+
+
 def download_cloud_recordings():
     """Download all cloud recordings, convert raw Opus to OGG."""
     if not _cloud_state["logged_in"] or not _cloud_state["token"]:
         return {"error": "Not logged in to Plaud cloud"}
 
-    data = cloud_api(
-        "/file/simple/web",
-        params={
-            "skip": 0,
-            "limit": 9999,
-            "is_trash": 0,
-            "sort_by": "start_time",
-            "is_desc": "true",
-        },
-    )
-    files = data.get("data_file_list", data.get("data_list", []))
+    raw = {}
+    files, migrated = list_recordings(cloud_api, on_item=raw.__setitem__)
     if not files:
         return {"files": [], "message": "No recordings in cloud"}
 
@@ -851,16 +856,17 @@ def download_cloud_recordings():
     active_rec_dir.mkdir(exist_ok=True)
     config = load_config()
     dismissed = set(config.get("deleted_ids", []))
-    cloud_file_ids = config.get("cloud_file_ids", {})
+    cloud_file_ids = dict(config.get("cloud_file_ids", {}))
     uploaded_names = set(config.get("uploaded_filenames", []))
     results = []
 
+    known = {recording_key(v): k for k, v in cloud_file_ids.items() if v} if migrated else {}
     for i, f in enumerate(files):
         ts = f.get("start_time", 0)
         if ts > 1e12:
             ts = ts / 1000
         dur = f.get("duration", 0)
-        if dur > 10000:
+        if not migrated and dur > 10000:
             dur = dur / 1000
         raw_name = f.get("filename", "unknown")
         name = str(raw_name).replace("/", "-").replace(":", "-")
@@ -870,6 +876,17 @@ def download_cloud_recordings():
 
         date_str = dt.fromtimestamp(ts).strftime("%Y-%m-%d_%H%M") if ts > 0 else "unknown"
         session_id = _resolve_cloud_session_id(date_str, raw_name, active_rec_dir, dismissed, cloud_file_ids)
+        if migrated:
+            key = recording_key(fid)
+            if key in known:
+                session_id = known[key]
+                validate_session_id(session_id)
+            elif session_id in cloud_file_ids and recording_key(cloud_file_ids[session_id]) != key:
+                import hashlib
+
+                suffix = hashlib.sha256(fid.encode()).hexdigest()[:12]
+                session_id = f"{session_id}_{suffix}"
+            cloud_file_ids[session_id] = fid
         ogg_path = active_rec_dir / f"{session_id}.ogg"
 
         if session_id in dismissed:
@@ -879,11 +896,12 @@ def download_cloud_recordings():
         if cloud_filename in uploaded_names:
             continue
 
-        if ogg_path.exists():
+        existing = ogg_path if ogg_path.exists() else ogg_path.with_suffix(".mp3")
+        if existing.exists():
             results.append(
                 {
                     "session_id": session_id,
-                    "ogg_path": str(ogg_path),
+                    "ogg_path": str(existing),
                     "duration": dur,
                     "status": "exists",
                     "cloud_name": name,
@@ -898,8 +916,7 @@ def download_cloud_recordings():
             continue
 
         try:
-            url_data = cloud_api(f"/file/temp-url/{fid}", params={"is_opus": 1})
-            url = url_data.get("temp_url_opus") or url_data.get("temp_url") or ""
+            url = audio_url(cloud_api, fid, migrated)
             if not url:
                 results.append({"session_id": session_id, "status": "no_url", "cloud_name": name})
                 continue
@@ -917,9 +934,10 @@ def download_cloud_recordings():
             if raw[:4] == b"OggS":
                 ogg_path.write_bytes(raw)
                 duration = dur
-            elif raw[:3] == b"ID3":
+            elif raw[:3] == b"ID3" or (migrated and raw[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
                 mp3_path = active_rec_dir / f"{session_id}.mp3"
                 mp3_path.write_bytes(raw)
+                update_config(lambda c, sid=session_id, fid=fid: c.setdefault("cloud_file_ids", {}).__setitem__(sid, fid))
                 results.append(
                     {
                         "session_id": session_id,
@@ -960,7 +978,23 @@ def download_cloud_recordings():
         except Exception as e:
             results.append({"session_id": session_id, "status": f"error: {e}", "cloud_name": name})
 
-    return {"files": results}
+    metadata = {}
+    if migrated:
+        from app.state import cloud
+        from app.state.cloud_metadata import sync_metadata
+
+        index = {f["id"]: f for f in files}
+        matched = {
+            row["session_id"]: index[cloud_file_ids[row["session_id"]]]
+            for row in results
+            if row["status"] in ("new", "exists") and cloud_file_ids.get(row["session_id"]) in index
+        }
+        metadata = sync_metadata(cloud, matched, raw)
+        logging.info("Plaud metadata counts: %s", metadata)
+
+    if results and all(row["status"] not in ("new", "exists") for row in results):
+        raise ValueError("Plaud returned recordings but none could be downloaded. Try again later.")
+    return {"files": results, "metadata": metadata}
 
 
 def upload_to_cloud(ogg_path, filename, duration, file_type="OPUS", scene=1, start_time_ms=None):
@@ -1059,19 +1093,10 @@ def upload_local_recordings_to_cloud():
     if not _cloud_state.get("token"):
         return {"error": "Not logged in"}
 
-    try:
-        cloud_data = cloud_api(
-            "/file/simple/web",
-            params={
-                "skip": 0,
-                "limit": 9999,
-                "is_trash": 0,
-            },
-        )
-        cloud_files = cloud_data.get("data_file_list", cloud_data.get("data_list", []))
-        cloud_filenames = {f.get("filename", "") for f in cloud_files}
-    except Exception:
-        cloud_filenames = set()
+    cloud_files, migrated = list_recordings(cloud_api)
+    if migrated:
+        return {"error": "Plaud 4.0 upload is not supported. Select Download only."}
+    cloud_filenames = {f.get("filename", "") for f in cloud_files}
 
     config = load_config()
     custom_names = config.get("recording_names", {})

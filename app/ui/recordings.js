@@ -921,7 +921,7 @@ async function _runAutoProcessQueue() {
           );
           if (result && result.error) throw new Error(result.error);
         }
-        if (app.settings.auto_summarise) {
+        if (app.settings.auto_summarise && !app.transcripts[item.sid]?.summary) {
           app.processingIds.set(item.sid, 'summarizing');
           renderRecordingsList();
           await window.plaud.summarize(item.sid);

@@ -1106,8 +1106,11 @@ function _startBgPoll() {
       const result = await window.plaud.cloudSync(direction);
       if (result.error) return;
       const downloaded = result.download?.files?.filter(f => f.status === 'new') || [];
+      const meta = result.download?.metadata || {};
       if (downloaded.length > 0) {
         toast(`Cloud sync: ${downloaded.length} new recording(s)`, 'info');
+      }
+      if (downloaded.length || meta.titles_updated || meta.labels_added || meta.transcripts_added || meta.summaries_added || meta.native_updated) {
         await loadRecordings();
       }
     } catch {}
